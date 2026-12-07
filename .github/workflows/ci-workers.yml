@@ -68,7 +68,12 @@ jobs:
           fi
 
           root_status=$(curl -sS -o /tmp/typwrite-ci-root.html -w '%{http_code}' http://127.0.0.1:8793/)
-          deep_status=$(curl -sS -o /tmp/typwrite-ci-deep.html -w '%{http_code}' http://127.0.0.1:8793/some/deep/route)
+          # Cloudflare Assets SPA fallback (not_found_handling: single-page-application) only
+          # triggers for real browser navigations. A bare curl gets 404 legitimately, so
+          # send the navigate headers to exercise the SPA fallback path.
+          deep_status=$(curl -sS -o /tmp/typwrite-ci-deep.html -w '%{http_code}' \
+            -H 'Sec-Fetch-Mode: navigate' -H 'Accept: text/html' \
+            http://127.0.0.1:8793/some/deep/route)
 
           echo "GET / -> $root_status"
           echo "GET /some/deep/route -> $deep_status"
