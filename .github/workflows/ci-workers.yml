@@ -1,0 +1,84 @@
+name: CI - Cloudflare Workers (PR gate)
+
+# Additive PR-level gate: the deploy workflow intentionally remains main-only.
+# These checks need no Cloudflare credentials or secrets.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-workers:
+    runs-on: ubuntu-latest
+    env:
+      CI: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck (Workers sources)
+        run: bun run typecheck:workers
+
+      - name: Build Vite SPA + Nitro Worker
+        run: bun run build:workers
+
+      - name: Wrangler dry-run (offline, no credentials)
+        run: ./node_modules/.bin/wrangler deploy --dry-run --outdir /tmp/typwrite-ci-dryrun
+
+      - name: Wrangler dev --local runtime smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./node_modules/.bin/wrangler dev --local --port 8793 \
+            --persist-to /tmp/typwrite-ci-wrangler-state > /tmp/typwrite-ci-wrangler.log 2>&1 &
+          WRANGLER_PID=$!
+          trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
+
+          ready=0
+          for _ in $(seq 1 45); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8793/ 2>/dev/null; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$WRANGLER_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "wrangler dev did not become ready"
+            cat /tmp/typwrite-ci-wrangler.log
+            exit 1
+          fi
+
+          root_status=$(curl -sS -o /tmp/typwrite-ci-root.html -w '%{http_code}' http://127.0.0.1:8793/)
+          deep_status=$(curl -sS -o /tmp/typwrite-ci-deep.html -w '%{http_code}' http://127.0.0.1:8793/some/deep/route)
+
+          echo "GET / -> $root_status"
+          echo "GET /some/deep/route -> $deep_status"
+
+          test "$root_status" = "200"
+          test "$deep_status" = "200"
+          grep -q '<div id="root"' /tmp/typwrite-ci-root.html
+          grep -q '<div id="root"' /tmp/typwrite-ci-deep.html
+
+          if grep -q '__STATIC_CONTENT_MANIFEST' /tmp/typwrite-ci-wrangler.log; then
+            echo "Worker referenced legacy static content manifest"
+            exit 1
+          fi
